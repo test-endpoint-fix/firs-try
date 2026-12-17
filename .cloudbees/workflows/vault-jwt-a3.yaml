@@ -1,0 +1,30 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-a3
+
+# CBP-77833, case A3: the OIDC token request fails when the workflow does not
+# have 'permissions: id-token: write'. Deliberately NO permissions block here.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+# The step is expected to FAIL (continue-on-error keeps the run going so the
+# log can be read). Needs one secret property: VAULT_URL.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  a3-no-id-token:
+    steps:
+      # Expect the step to fail with the token-exchange error, for example
+      # "OIDC ID token request failed (HTTP 403): ... - is 'permissions: id-token: write' set,
+      # and is this not a PR-triggered run?", and no 'Authenticated to Vault' line.
+      - id: a3-no-id-token
+        name: "A3: no id-token: write (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: unify-test
+          audience: vault-test
+          secrets: |
+            secret/data/app/db username | db_username
