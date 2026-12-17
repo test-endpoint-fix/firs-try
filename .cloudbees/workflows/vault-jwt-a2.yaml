@@ -1,0 +1,46 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-a2
+
+# CBP-77833, case A2: empty role and empty audience must fail before any request.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+# Both steps are expected to FAIL (continue-on-error keeps the run going so each
+# step's log can be read). Needs one secret property: VAULT_URL.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  a2-validation:
+    steps:
+      # A2a: empty role. Expect the step to fail with "role is required for jwt auth"
+      # and no 'Authenticating to Vault' line in its log.
+      - id: a2a-empty-role
+        name: "A2a: empty role (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: ""
+          audience: vault-test
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # A2b: empty audience. Expect the step to fail with
+      # "audience is required for jwt auth without jwtPrivateKey" and no
+      # 'Authenticating to Vault' line in its log.
+      - id: a2b-empty-audience
+        name: "A2b: empty audience (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: unify-test
+          audience: ""
+          secrets: |
+            secret/data/app/db username | db_username
