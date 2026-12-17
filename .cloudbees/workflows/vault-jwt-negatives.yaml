@@ -1,0 +1,177 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-negatives
+
+# CBP-77833, self-signed negative cases N1-N7 (group 2). Every step except N7 is expected to
+# FAIL (continue-on-error keeps the run going so each step's log can be read).
+# Runs against a throwaway dev-mode Vault started as a service container; no license, no
+# secret properties. Manual run only.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+#
+#   N1  bad key (base64 of non-key text)       -> fails before any request, key parse error
+#   N2  wrong jwtKeyPassword                   -> fails before any request, key parse error
+#   N3  valid key Vault does not trust         -> Vault 400, signature verification failed
+#   N4  jwtTtl 0                               -> InvalidArgument: jwtTtl must be a positive number of seconds
+#   N5  jwtTtl -5                              -> InvalidArgument: jwtTtl must be a positive number of seconds
+#   N6  jwtTtl abc                             -> InvalidArgument: jwtTtl must be a positive number of seconds
+#   N7  jwtTtl 99999999999 (informational)     -> the action has no upper bound; record what happens
+
+on:
+  workflow_dispatch:
+
+jobs:
+  negatives:
+    services:
+      vault:
+        image: public.ecr.aws/hashicorp/vault:1.17.2
+        entrypoint: vault
+        args: server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200
+    steps:
+      - id: seed-vault
+        name: "Seed dev Vault: secret, policy, JWT mount, test keys"
+        uses: docker://golang:1.26.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          VAULT_ADDR=http://localhost:8200
+          ROOT_TOKEN=root
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null "$VAULT_ADDR/v1/sys/health"; then break; fi
+            echo "waiting for Vault ($i/30)..."; sleep 2
+          done
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"data":{"username":"svc_app","password":"s3cr3t"}}' \
+            "$VAULT_ADDR/v1/secret/data/app/db" >/dev/null
+
+          curl -sSf --request PUT --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"policy":"path \"secret/data/*\" { capabilities = [\"read\"] }"}' \
+            "$VAULT_ADDR/v1/sys/policy/app-read" >/dev/null
+
+          command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+          D=$(mktemp -d)
+          # Trusted key (public half registered with Vault), its encrypted copy, and an untrusted key.
+          openssl genrsa -out "$D/rsa.key" 2048 2>/dev/null
+          openssl rsa -in "$D/rsa.key" -pubout -out "$D/rsa.pub" 2>/dev/null
+          openssl pkcs8 -topk8 -in "$D/rsa.key" -out "$D/rsa-enc.key" -passout pass:jwt-key-pw
+          openssl genrsa -out "$D/other.key" 2048 2>/dev/null
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"type":"jwt"}' "$VAULT_ADDR/v1/sys/auth/jwt" >/dev/null
+
+          RSA_PUB=$(awk '{printf "%s\\n", $0}' "$D/rsa.pub")
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data "{\"jwt_validation_pubkeys\":[\"$RSA_PUB\"]}" \
+            "$VAULT_ADDR/v1/auth/jwt/config" >/dev/null
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"role_type":"jwt","user_claim":"sub","bound_audiences":["vault-test"],"token_policies":"app-read","token_ttl":"10m"}' \
+            "$VAULT_ADDR/v1/auth/jwt/role/jwt-test" >/dev/null
+
+          printf '%s' "$(base64 -w0 < "$D/rsa.key")" > "$CLOUDBEES_OUTPUTS/rsa_key_b64"
+          printf '%s' "$(base64 -w0 < "$D/rsa-enc.key")" > "$CLOUDBEES_OUTPUTS/rsa_enc_key_b64"
+          printf '%s' "$(base64 -w0 < "$D/other.key")" > "$CLOUDBEES_OUTPUTS/other_key_b64"
+          printf '%s' "$(printf 'this is not a private key' | base64 -w0)" > "$CLOUDBEES_OUTPUTS/bad_key_b64"
+          echo "seeded"
+
+      # N1: expect a key parse error, InvalidArgument, no 'Authenticating to Vault' line.
+      - id: n1
+        name: "N1: bad key (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.bad_key_b64 }}
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # N2: expect a key parse / decryption error, InvalidArgument, no 'Authenticating to Vault' line.
+      - id: n2
+        name: "N2: wrong jwtKeyPassword (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_enc_key_b64 }}
+          jwtKeyPassword: not-the-password
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # N3: expect Vault 400 with a signature verification error ('Authenticating to Vault' line present).
+      - id: n3
+        name: "N3: untrusted key (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.other_key_b64 }}
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # N4-N6: expect "jwtTtl must be a positive number of seconds, got ..." (InvalidArgument).
+      - id: n4
+        name: "N4: jwtTtl 0 (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          jwtTtl: "0"
+          secrets: |
+            secret/data/app/db username | db_username
+
+      - id: n5
+        name: "N5: jwtTtl -5 (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          jwtTtl: "-5"
+          secrets: |
+            secret/data/app/db username | db_username
+
+      - id: n6
+        name: "N6: jwtTtl abc (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          jwtTtl: "abc"
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # N7 (informational): the action only rejects non-numeric or <= 0 values, there is no upper bound.
+      # Record whether the step passes or Vault rejects the login.
+      - id: n7
+        name: "N7: very large jwtTtl (informational)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          jwtTtl: "99999999999"
+          secrets: |
+            secret/data/app/db username | db_username
