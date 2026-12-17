@@ -1,0 +1,145 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-regression
+
+# CBP-77833, group 3 and 4:
+#   R1  method approle still works unchanged
+#   R2  method token still works unchanged
+#   L1  4096-bit RSA key is masked and works on the current runner CLI (64 KiB mask limit, CBP-69347)
+# Runs against a throwaway dev-mode Vault started as a service container; no license, no
+# secret properties. Manual run only.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+# L2 (older runner CLI, about 997 bytes) is NOT covered here: it needs an older runner CLI.
+# The final step checks that each case returned both secret values (masked in the log).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  regression:
+    services:
+      vault:
+        image: public.ecr.aws/hashicorp/vault:1.17.2
+        entrypoint: vault
+        args: server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200
+    steps:
+      - id: seed-vault
+        name: "Seed dev Vault: secret, policy, AppRole, token, JWT mount, 4096-bit key"
+        uses: docker://golang:1.26.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          VAULT_ADDR=http://localhost:8200
+          ROOT_TOKEN=root
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null "$VAULT_ADDR/v1/sys/health"; then break; fi
+            echo "waiting for Vault ($i/30)..."; sleep 2
+          done
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"data":{"username":"svc_app","password":"s3cr3t"}}' \
+            "$VAULT_ADDR/v1/secret/data/app/db" >/dev/null
+
+          curl -sSf --request PUT --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"policy":"path \"secret/data/*\" { capabilities = [\"read\"] }"}' \
+            "$VAULT_ADDR/v1/sys/policy/app-read" >/dev/null
+
+          # AppRole: multi-use secret id
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"type":"approle"}' "$VAULT_ADDR/v1/sys/auth/approle" >/dev/null
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"token_policies":"app-read","secret_id_num_uses":0}' \
+            "$VAULT_ADDR/v1/auth/approle/role/shared-role" >/dev/null
+          ROLE_ID=$(curl -sSf --header "X-Vault-Token: $ROOT_TOKEN" \
+            "$VAULT_ADDR/v1/auth/approle/role/shared-role/role-id" \
+            | grep -o '"role_id":"[^"]*"' | cut -d'"' -f4)
+          SECRET_ID=$(curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            "$VAULT_ADDR/v1/auth/approle/role/shared-role/secret-id" \
+            | grep -o '"secret_id":"[^"]*"' | cut -d'"' -f4)
+          printf '%s' "$ROLE_ID" > "$CLOUDBEES_OUTPUTS/role_id"
+          printf '%s' "$SECRET_ID" > "$CLOUDBEES_OUTPUTS/secret_id"
+
+          # Token: a read-only token
+          VALID_TOKEN=$(curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"policies":["app-read"],"ttl":"10m"}' \
+            "$VAULT_ADDR/v1/auth/token/create" \
+            | grep -o '"client_token":"[^"]*"' | cut -d'"' -f4)
+          printf '%s' "$VALID_TOKEN" > "$CLOUDBEES_OUTPUTS/valid_token"
+
+          # JWT mount with a 4096-bit RSA key
+          command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+          D=$(mktemp -d)
+          openssl genrsa -out "$D/rsa4096.key" 4096 2>/dev/null
+          openssl rsa -in "$D/rsa4096.key" -pubout -out "$D/rsa4096.pub" 2>/dev/null
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"type":"jwt"}' "$VAULT_ADDR/v1/sys/auth/jwt" >/dev/null
+          PUB=$(awk '{printf "%s\\n", $0}' "$D/rsa4096.pub")
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data "{\"jwt_validation_pubkeys\":[\"$PUB\"]}" \
+            "$VAULT_ADDR/v1/auth/jwt/config" >/dev/null
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"role_type":"jwt","user_claim":"sub","bound_audiences":["vault-test"],"token_policies":"app-read","token_ttl":"10m"}' \
+            "$VAULT_ADDR/v1/auth/jwt/role/jwt-test" >/dev/null
+          printf '%s' "$(base64 -w0 < "$D/rsa4096.key")" > "$CLOUDBEES_OUTPUTS/rsa4096_key_b64"
+          echo "seeded; 4096-bit key base64 length: $(base64 -w0 < "$D/rsa4096.key" | wc -c) bytes"
+
+      - id: r1
+        name: "R1: approle"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: approle
+          roleId: ${{ steps.seed-vault.outputs.role_id }}
+          secretId: ${{ steps.seed-vault.outputs.secret_id }}
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      - id: r2
+        name: "R2: token"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: token
+          token: ${{ steps.seed-vault.outputs.valid_token }}
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      - id: l1
+        name: "L1: 4096-bit RSA key (current runner CLI)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa4096_key_b64 }}
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      # Deliberately prints the outputs: the log must show *** only.
+      - name: "Verify R1, R2, L1 returned the secrets"
+        uses: docker://golang:1.26.3
+        shell: bash
+        env:
+          R1: ${{ steps.r1.outputs.vault_output }}
+          R2: ${{ steps.r2.outputs.vault_output }}
+          L1: ${{ steps.l1.outputs.vault_output }}
+        run: |
+          set -uo pipefail
+          fail=0
+          for c in R1 R2 L1; do
+            out="${!c}"
+            echo "$c output: $out"
+            if echo "$out" | grep -q '"db_username":"svc_app"' && echo "$out" | grep -q '"db_password":"s3cr3t"'; then
+              echo "$c: PASS"
+            else
+              echo "$c: FAIL"; fail=1
+            fi
+          done
+          exit $fail
