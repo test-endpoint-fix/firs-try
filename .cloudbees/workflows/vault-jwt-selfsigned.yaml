@@ -1,0 +1,156 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-selfsigned
+
+# CBP-77833, self-signed JWT cases S1-S4 (group 1): the action signs its own JWT with
+# jwtPrivateKey, so no Unify OIDC token and no id-token permission are needed.
+# Runs against a throwaway dev-mode Vault started as a service container; nothing persists,
+# no license, no secret properties. Manual run only.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+#
+#   S1  plain RSA 2048 key
+#   S2  PKCS#8 encrypted RSA key + jwtKeyPassword
+#   S3  EC P-256 key
+#   S4  RSA key + custom jwtTtl (120)
+# The final step checks that each case returned both secret values (masked in the log).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  selfsigned:
+    services:
+      vault:
+        image: public.ecr.aws/hashicorp/vault:1.17.2
+        entrypoint: vault
+        args: server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200
+    steps:
+      - id: seed-vault
+        name: "Seed dev Vault: secret, policy, JWT mount, test keys"
+        uses: docker://golang:1.26.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          VAULT_ADDR=http://localhost:8200
+          ROOT_TOKEN=root
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null "$VAULT_ADDR/v1/sys/health"; then break; fi
+            echo "waiting for Vault ($i/30)..."; sleep 2
+          done
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"data":{"username":"svc_app","password":"s3cr3t"}}' \
+            "$VAULT_ADDR/v1/secret/data/app/db" >/dev/null
+
+          curl -sSf --request PUT --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"policy":"path \"secret/data/*\" { capabilities = [\"read\"] }"}' \
+            "$VAULT_ADDR/v1/sys/policy/app-read" >/dev/null
+
+          command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+          D=$(mktemp -d)
+          # S1 / S4: plain RSA key. S2: the same key, PKCS#8 encrypted. S3: EC P-256 key.
+          openssl genrsa -out "$D/rsa.key" 2048 2>/dev/null
+          openssl rsa -in "$D/rsa.key" -pubout -out "$D/rsa.pub" 2>/dev/null
+          openssl pkcs8 -topk8 -in "$D/rsa.key" -out "$D/rsa-enc.key" -passout pass:jwt-key-pw
+          openssl ecparam -name prime256v1 -genkey -noout -out "$D/ec.key"
+          openssl ec -in "$D/ec.key" -pubout -out "$D/ec.pub" 2>/dev/null
+
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"type":"jwt"}' "$VAULT_ADDR/v1/sys/auth/jwt" >/dev/null
+
+          RSA_PUB=$(awk '{printf "%s\\n", $0}' "$D/rsa.pub")
+          EC_PUB=$(awk '{printf "%s\\n", $0}' "$D/ec.pub")
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data "{\"jwt_validation_pubkeys\":[\"$RSA_PUB\",\"$EC_PUB\"]}" \
+            "$VAULT_ADDR/v1/auth/jwt/config" >/dev/null
+
+          # The self-signed JWT carries aud = the audience input, so bound_audiences must match it.
+          curl -sSf --request POST --header "X-Vault-Token: $ROOT_TOKEN" \
+            --data '{"role_type":"jwt","user_claim":"sub","bound_audiences":["vault-test"],"token_policies":"app-read","token_ttl":"10m"}' \
+            "$VAULT_ADDR/v1/auth/jwt/role/jwt-test" >/dev/null
+
+          printf '%s' "$(base64 -w0 < "$D/rsa.key")" > "$CLOUDBEES_OUTPUTS/rsa_key_b64"
+          printf '%s' "$(base64 -w0 < "$D/rsa-enc.key")" > "$CLOUDBEES_OUTPUTS/rsa_enc_key_b64"
+          printf '%s' "$(base64 -w0 < "$D/ec.key")" > "$CLOUDBEES_OUTPUTS/ec_key_b64"
+          echo "seeded"
+
+      - id: s1
+        name: "S1: plain RSA 2048 key"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      - id: s2
+        name: "S2: PKCS#8 encrypted RSA key + jwtKeyPassword"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_enc_key_b64 }}
+          jwtKeyPassword: jwt-key-pw
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      - id: s3
+        name: "S3: EC P-256 key"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.ec_key_b64 }}
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      - id: s4
+        name: "S4: RSA key with custom jwtTtl (120)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: http://localhost:8200
+          method: jwt
+          role: jwt-test
+          audience: vault-test
+          jwtPrivateKey: ${{ steps.seed-vault.outputs.rsa_key_b64 }}
+          jwtTtl: "120"
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      # Deliberately prints the outputs: the log must show *** only.
+      - name: "Verify S1-S4 returned the secrets"
+        uses: docker://golang:1.26.3
+        shell: bash
+        env:
+          S1: ${{ steps.s1.outputs.vault_output }}
+          S2: ${{ steps.s2.outputs.vault_output }}
+          S3: ${{ steps.s3.outputs.vault_output }}
+          S4: ${{ steps.s4.outputs.vault_output }}
+        run: |
+          set -uo pipefail
+          fail=0
+          for c in S1 S2 S3 S4; do
+            out="${!c}"
+            echo "$c output: $out"
+            if echo "$out" | grep -q '"db_username":"svc_app"' && echo "$out" | grep -q '"db_password":"s3cr3t"'; then
+              echo "$c: PASS"
+            else
+              echo "$c: FAIL"; fail=1
+            fi
+          done
+          exit $fail
