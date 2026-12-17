@@ -1,0 +1,80 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-test
+
+# CBP-77833: manual test of hashicorp-vault-actions `method: jwt` (Unify OIDC ID token).
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+# Needs one secret property: VAULT_URL. The OIDC login needs no Vault token.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - vault-actions-test
+
+permissions:
+  scm-token-org: read
+  id-token: write
+
+jobs:
+  oidc-happy-path:
+    steps:
+      - id: vault-health
+        name: "Check the runner can reach Vault"
+        uses: docker://golang:1.26.3
+        shell: bash
+        env:
+          VAULT_URL: ${{ secrets.VAULT_URL }}
+        run: |
+          set -euo pipefail
+          [ -n "$VAULT_URL" ] || { echo "VAULT_URL resolved to an empty value - check the secret property"; exit 1; }
+          code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$VAULT_URL/v1/sys/health" || true)
+          echo "vault health http status: $code (200 = active, 429/472/473 = standby/DR, 000 = unreachable)"
+          [ "$code" != "000" ]
+
+      # Prints only the payload of the token (claims), never the token itself.
+      - id: show-claims
+        name: "Show the OIDC token claims (payload only)"
+        uses: docker://golang:1.26.3
+        shell: bash
+        env:
+          API_URL: ${{ cloudbees.api.url }}
+          API_TOKEN: ${{ cloudbees.api.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          resp=$(curl -sS -m 30 -X POST \
+            -H "Authorization: Bearer $API_TOKEN" \
+            "${API_URL%/}/token-exchange/oidc-id-token/audience/vault-test")
+          token=$(printf '%s' "$resp" | sed -n 's/.*"idToken" *: *"\([^"]*\)".*/\1/p')
+          [ -n "$token" ] || { echo "no idToken in the response"; exit 1; }
+          payload=$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          echo "token claims:"
+          printf '%s' "$payload" | base64 -d
+          echo
+
+      - id: a1-happy-path
+        name: "A1: jwt login with the Unify OIDC token"
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: unify-test
+          audience: vault-test
+          secrets: |
+            secret/data/app/db username | db_username;
+            secret/data/app/db password | db_password
+
+      # Deliberately prints the output: the log must show *** only.
+      - name: "A1: verify the values and prove masking"
+        uses: docker://golang:1.26.3
+        shell: bash
+        env:
+          VAULT_OUTPUT: ${{ steps.a1-happy-path.outputs.vault_output }}
+        run: |
+          set -euo pipefail
+          echo "vault output: $VAULT_OUTPUT"
+          echo "$VAULT_OUTPUT" | grep -q '"db_username":"svc_app"'
+          echo "$VAULT_OUTPUT" | grep -q '"db_password":"s3cr3t"'
+          echo "OK: values resolved (check the log: none of them may appear in clear text)"
