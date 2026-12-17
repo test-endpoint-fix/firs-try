@@ -1,0 +1,48 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: vault-jwt-a4
+
+# CBP-77833, case A4: Vault rejects the login (audience or bound-claim mismatch)
+# and the step fails with Vault's own error message.
+# Throwaway workflow for branch vault-actions-test; do not merge to main.
+# Both steps are expected to FAIL (continue-on-error keeps the run going so each
+# step's log can be read). Needs one secret property: VAULT_URL.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  a4-vault-rejects:
+    steps:
+      # A4a: role unify-test-badaud only accepts audience cbp://<org_id>@other,
+      # but the token carries cbp://<org_id>@vault-test. Expect a Vault 400 about
+      # the audience, e.g. "error validating claims" / "audience claim does not match".
+      - id: a4a-audience-mismatch
+        name: "A4a: audience mismatch (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: unify-test-badaud
+          audience: vault-test
+          secrets: |
+            secret/data/app/db username | db_username
+
+      # A4b: role unify-test-badclaim has the right audience but requires
+      # repository "some-other-repo"; the token says "firs-try". Expect a Vault 400:
+      # claim "repository" does not match any associated bound claim values.
+      - id: a4b-claim-mismatch
+        name: "A4b: bound claim mismatch (expected to fail)"
+        continue-on-error: true
+        uses: calculi-corp/hashicorp-vault-actions/actions/fetch-vault-secrets@main
+        with:
+          url: ${{ secrets.VAULT_URL }}
+          method: jwt
+          role: unify-test-badclaim
+          audience: vault-test
+          secrets: |
+            secret/data/app/db username | db_username
